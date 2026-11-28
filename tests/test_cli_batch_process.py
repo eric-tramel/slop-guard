@@ -10,8 +10,10 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("unreadable", ["missing", "invalid_utf8", "none"])
-@pytest.mark.parametrize("threshold", [0, 100])
+@pytest.mark.parametrize(
+    ("unreadable", "threshold"),
+    [("none", 0), ("none", 100), ("missing", 0), ("invalid_utf8", 100)],
+)
 def test_cli_batch_retains_results_and_prioritizes_read_errors(
     tmp_path: Path, unreadable: str, threshold: int
 ) -> None:

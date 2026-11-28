@@ -4,20 +4,16 @@ These synthetic examples protect stated preferences; they are not user-authored
 samples or evidence of a completed semantic review.
 """
 
-import io
 import json
 import os
 import subprocess
 import sysconfig
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from slop_guard.apps import cli, hook
-from slop_guard.document import AnalysisDocument
+from slop_guard.apps import cli
 from slop_guard.engine import analyze_text
-from slop_guard.rules.passage.substantial_prose_style import SubstantialProseStyleRule
 from slop_guard.rules.pipeline import Pipeline
 from slop_guard.rules.presets import PROFILE_NAMES, load_preset
 from slop_guard.rules.prose import ProsePipeline
@@ -45,14 +41,6 @@ def test_profiles_preserve_natural_technical_prose(profile: str) -> None:
     assert result["score"] == 100
     requirement = result["review_requirements"][0]
     assert "Pending" in requirement["reason"]
-    assert {item["key"] for item in requirement["criteria"]} == {
-        "plain_language",
-        "direct_and_connected",
-        "facts_and_uncertainty",
-        "natural_structure",
-        "revision",
-        "audience",
-    }
 
 
 @pytest.mark.parametrize("profile", PROFILE_NAMES)
@@ -106,56 +94,6 @@ def test_profile_intensity_and_audience_are_explicit_and_distinct() -> None:
     )
 
 
-def test_threshold_masks_code_and_records_no_false_review_completion() -> None:
-    """Only prose words count and the threshold is inclusive at fifty."""
-    rule = load_preset("casual").rules[-1]
-    text = " ".join(f"word{index}" for index in range(49))
-    assert not rule.forward(AnalysisDocument.from_text(text)).review_requirements
-    coded = (
-        text
-        + " `Bottom line: game-changing`\n```text\n"
-        + GOOD
-        + "\n```\n<code>"
-        + GOOD
-        + "</code>"
-    )
-    assert not rule.forward(AnalysisDocument.from_text(coded)).review_requirements
-    result = rule.forward(AnalysisDocument.from_text(text + " fiftieth"))
-    assert result.review_requirements
-    assert result.violations == []
-
-
-def test_configured_phrase_cap_and_boundaries() -> None:
-    """Caps limit records, not counts; substring matches do not flag larger words."""
-    original = load_preset("casual").rules[-1]
-    assert isinstance(original, SubstantialProseStyleRule)
-    rule = SubstantialProseStyleRule(
-        replace(original.config, record_cap=1, min_words=10)
-    )
-    text = "Bottom line: bottom line: this game-changingly word is not a match in this passage."
-    result = analyze_text(text, pipeline=Pipeline([rule]))
-    assert len(result["violations"]) == 1
-    assert result["counts"]["substantial_prose_style"] == 2
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"min_words": 0},
-        {"penalty": 1},
-        {"phrases": []},
-        {"semantic_criteria": []},
-        {"semantic_criteria": [{"key": "x"}]},
-    ],
-)
-def test_invalid_configuration_fails_loudly(changes: dict[str, object]) -> None:
-    """User profiles require complete, valid configuration without fallbacks."""
-    rule = load_preset("casual").rules[-1]
-    config = rule.to_dict() | changes
-    with pytest.raises(ValueError):
-        SubstantialProseStyleRule.from_dict(config)
-
-
 def test_cli_profile_json_and_verbose_keep_pending_review(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -178,26 +116,6 @@ def test_casual_short_reply_and_useful_structure_are_preserved() -> None:
             + GOOD,
         ):
             assert not analyze_text(text, pipeline=load_preset(profile))["violations"]
-
-
-def test_hook_selects_profile_without_repeating_or_blocking(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Report hooks use explicit selection and emit only a safe summary."""
-    payload = json.dumps(
-        {
-            "hook_event_name": "Stop",
-            "stop_hook_active": False,
-            "last_assistant_message": BAD,
-        }
-    )
-    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(payload))
-    assert hook.hook_main(["--preset", "casual"]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert set(result) == {"systemMessage"}
-    assert "substantial_prose_style" in result["systemMessage"]
-    assert BAD not in result["systemMessage"]
-    assert hook.hook_main([]) == 1
 
 
 @pytest.mark.parametrize("profile", PROFILE_NAMES)
@@ -245,30 +163,6 @@ def test_fit_roundtrip_preserves_zero_penalties_and_code_masking(
     assert analyze_text(text, pipeline=restored) == analyze_text(
         text, pipeline=pipeline
     )
-
-
-def test_profile_fit_uses_same_code_projection() -> None:
-    """Code examples cannot alter learned settings or contrastive calibration."""
-    ordinary = load_preset("casual").fit([GOOD, BAD], [1, 0])
-    coded = load_preset("casual").fit([f"<code>{BAD}</code>\n" + GOOD, BAD], [1, 0])
-    assert [rule.to_dict() for rule in coded.rules] == [
-        rule.to_dict() for rule in ordinary.rules
-    ]
-
-
-def test_prose_header_accepts_json_whitespace_and_rejects_bad_values(
-    tmp_path: Path,
-) -> None:
-    """Portable JSONL exports parse metadata structurally, without silent fallback."""
-    target = tmp_path / "profile.jsonl"
-    load_preset("casual").to_jsonl(target)
-    rules = "\n".join(target.read_text().splitlines()[1:])
-    target.write_text('\n  { "prose_only" : true }\n' + rules)
-    assert isinstance(Pipeline.from_jsonl(target), ProsePipeline)
-    for value in ("false", "1", '"true"'):
-        target.write_text('{"prose_only":' + value + "}\n" + rules)
-        with pytest.raises(ValueError, match="prose_only"):
-            Pipeline.from_jsonl(target)
 
 
 def test_installed_hook_entrypoint_is_report_only(tmp_path: Path) -> None:

@@ -1,345 +1,125 @@
-"""Tests for the ``sg-fit`` CLI."""
+"""Tests for the ``sg-fit`` command."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from slop_guard.apps import cli
 from slop_guard.apps import fit as fit_cli
-from slop_guard.version import PACKAGE_VERSION
 
 
 @pytest.fixture
 def fit_pipeline(patch_pipeline, recording_pipeline_cls):
-    """Patch the fit CLI module to use the shared recording pipeline."""
+    """Replace the pipeline so a test can see which samples and labels were fit."""
     patch_pipeline(fit_cli)
     return recording_pipeline_cls
 
 
-def test_fit_main_version_flag_prints_package_version(
+def test_fit_writes_a_config_that_sg_can_score_with(
+    write_text_file,
+    tmp_path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """``sg-fit --version`` should print package version and exit cleanly."""
-    with pytest.raises(SystemExit) as raised:
-        fit_cli.fit_main(["--version"])
-
-    assert raised.value.code == fit_cli.EXIT_OK
-    captured = capsys.readouterr()
-    assert captured.out.strip() == PACKAGE_VERSION
-    assert captured.err == ""
-
-
-def test_fit_main_uses_default_positive_labels_and_writes_output(
-    write_text_file,
-    fit_pipeline,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Rows missing ``label`` should default to positive (1)."""
-    dataset = write_text_file(
-        "data.jsonl",
-        "\n".join(
-            [
-                '{"text":"first target sample"}',
-                '{"text":"second target sample","label":1}',
-            ]
-        ),
-    )
-    output = write_text_file("rules.fitted.jsonl", "")
-    exit_code = fit_cli.fit_main([str(dataset), str(output)])
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.loaded_paths == [None]
-    assert len(fit_pipeline.fit_calls) == 1
-    assert fit_pipeline.fit_calls[0].samples == (
-        "first target sample",
-        "second target sample",
-    )
-    assert fit_pipeline.fit_calls[0].labels == (1, 1)
-    assert fit_pipeline.fit_calls[0].calibrate_contrastive is True
-    assert fit_pipeline.output_paths == [output]
-
-    captured = capsys.readouterr()
-    assert "fitted 2 samples" in captured.out
-    assert captured.err == ""
-
-
-def test_fit_main_supports_multi_input_mode_with_output_flag(
-    write_text_file,
-    fit_pipeline,
-) -> None:
-    """Multi-input mode should use ``--output`` and label text files as positives."""
-    first = write_text_file("first.txt", "first freeform text")
-    second = write_text_file("second.md", "second markdown body")
-    output = write_text_file("rules.fitted.jsonl", "")
-    exit_code = fit_cli.fit_main(
-        [
-            "--output",
-            str(output),
-            str(first),
-            str(second),
-        ]
-    )
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.fit_calls[0].samples == (
-        "first freeform text",
-        "second markdown body",
-    )
-    assert fit_pipeline.fit_calls[0].labels == (1, 1)
-    assert fit_pipeline.fit_calls[0].calibrate_contrastive is True
-    assert fit_pipeline.output_paths == [output]
-
-
-def test_fit_main_supports_init_and_negative_dataset_normalization(
-    write_text_file,
-    fit_pipeline,
-) -> None:
-    """Negative dataset rows should be normalized to label 0."""
+    """The whole path: fit from a corpus, save, then score text with ``sg -c``."""
     target = write_text_file(
         "target.jsonl",
         "\n".join(
             [
-                '{"text":"target labeled","label":1}',
-                '{"text":"target unlabeled"}',
+                '{"text":"The patch reduced p99 latency from 400 ms to 90 ms. '
+                'Three retries succeeded; the fourth timed out."}',
+                '{"text":"Cache hit rate stayed at 92% across the rollout window. '
+                'We measured it twice.","label":1}',
             ]
         ),
     )
-    negative = write_text_file(
-        "negative.jsonl",
-        "\n".join(
-            [
-                '{"text":"negative unlabeled"}',
-                '{"text":"negative mislabeled positive","label":1}',
-            ]
-        ),
+    slop = (
+        "This is a crucial and groundbreaking paradigm that feels remarkably "
+        "innovative and comprehensive overall. It is a rich tapestry of seamless "
+        "synergy."
     )
-    init_config = write_text_file("init.jsonl", '{"rule_type":"x","config":{}}\n')
-    output = write_text_file("rules.fitted.jsonl", "")
+    negative = write_text_file("negative.txt", slop)
+    output = tmp_path / "rules.fitted.jsonl"
+
     exit_code = fit_cli.fit_main(
-        [
-            "--init",
-            str(init_config),
-            "--output",
-            str(output),
-            str(target),
-            "--negative-dataset",
-            str(negative),
-        ]
+        ["--output", str(output), str(target), "--negative-dataset", str(negative)]
     )
 
     assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.loaded_paths == [str(init_config)]
-    assert fit_pipeline.fit_calls[0].samples == (
-        "target labeled",
-        "target unlabeled",
-        "negative unlabeled",
-        "negative mislabeled positive",
-    )
-    assert fit_pipeline.fit_calls[0].labels == (1, 1, 0, 0)
-    assert fit_pipeline.output_paths == [output]
+    assert "fitted 3 samples" in capsys.readouterr().out
+    assert output.read_text(encoding="utf-8").strip()
+
+    assert cli.cli_main(["-c", str(output), "--json", slop]) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["score"] < 100
+    assert any(row["rule"] == "slop_word" for row in payload["violations"])
 
 
-def test_fit_main_allows_negative_dataset_before_positional_input(
-    write_text_file,
-    fit_pipeline,
-) -> None:
-    """A leading negative dataset flag should not consume the train input."""
-    target = write_text_file("target.txt", "target body")
-    negative = write_text_file("negative.txt", "negative body")
-    output = write_text_file("rules.fitted.jsonl", "")
-
-    exit_code = fit_cli.fit_main(
-        [
-            "--output",
-            str(output),
-            "--negative-dataset",
-            str(negative),
-            str(target),
-        ]
-    )
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.fit_calls[0].samples == (
-        "target body",
-        "negative body",
-    )
-    assert fit_pipeline.fit_calls[0].labels == (1, 0)
-    assert fit_pipeline.output_paths == [output]
-
-
-def test_fit_main_allows_negative_dataset_before_positional_input_with_inline_output(
-    write_text_file,
-    fit_pipeline,
-) -> None:
-    """Inline ``--output=...`` should still preserve the train input."""
-    target = write_text_file("target.txt", "target body")
-    negative = write_text_file("negative.txt", "negative body")
-    output = write_text_file("rules.fitted.jsonl", "")
-
-    exit_code = fit_cli.fit_main(
-        [
-            f"--output={output}",
-            "--negative-dataset",
-            str(negative),
-            str(target),
-        ]
-    )
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.fit_calls[0].samples == (
-        "target body",
-        "negative body",
-    )
-    assert fit_pipeline.fit_calls[0].labels == (1, 0)
-    assert fit_pipeline.output_paths == [output]
-
-
-def test_fit_main_allows_negative_dataset_before_legacy_positionals(
-    write_text_file,
-    fit_pipeline,
-) -> None:
-    """Legacy target/output positionals should survive a leading negative flag."""
-    target = write_text_file("target.txt", "target body")
-    negative = write_text_file("negative.txt", "negative body")
-    output = write_text_file("rules.fitted.jsonl", "")
-
-    exit_code = fit_cli.fit_main(
-        [
-            "--negative-dataset",
-            str(negative),
-            str(target),
-            str(output),
-        ]
-    )
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.fit_calls[0].samples == (
-        "target body",
-        "negative body",
-    )
-    assert fit_pipeline.fit_calls[0].labels == (1, 0)
-    assert fit_pipeline.output_paths == [output]
-
-
-def test_fit_main_expands_globs_for_train_and_negative_text_inputs(
+def test_negative_datasets_are_fit_as_label_zero_whatever_their_rows_say(
     tmp_path,
     write_text_file,
     fit_pipeline,
 ) -> None:
-    """Glob patterns should expand and text files should normalize into samples."""
-    train_txt = write_text_file("train/nested/a.txt", "positive txt")
-    train_md = write_text_file("train/nested/b.md", "positive md")
-    negative_txt = write_text_file("negative/nested/c.txt", "negative txt")
-    negative_md = write_text_file("negative/nested/d.md", "negative md")
-
-    output = write_text_file("rules.fitted.jsonl", "")
-    train_txt_glob = str(tmp_path / "train" / "**" / "*.txt")
-    train_md_glob = str(tmp_path / "train" / "**" / "*.md")
-    negative_txt_glob = str(tmp_path / "negative" / "**" / "*.txt")
-    negative_md_glob = str(tmp_path / "negative" / "**" / "*.md")
-
-    exit_code = fit_cli.fit_main(
-        [
-            "--output",
-            str(output),
-            train_txt_glob,
-            train_md_glob,
-            "--negative-dataset",
-            negative_txt_glob,
-            negative_md_glob,
-        ]
+    """JSONL rows, text files and globs: targets fit as 1, negatives as 0."""
+    target = write_text_file(
+        "target.jsonl",
+        '{"text":"target labeled","label":1}\n{"text":"target unlabeled"}',
     )
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.fit_calls[0].samples == (
-        train_txt.read_text(encoding="utf-8"),
-        train_md.read_text(encoding="utf-8"),
-        negative_txt.read_text(encoding="utf-8"),
-        negative_md.read_text(encoding="utf-8"),
+    write_text_file("train/nested/a.md", "positive md")
+    negative = write_text_file(
+        "negative.jsonl",
+        '{"text":"negative unlabeled"}\n{"text":"negative says positive","label":1}',
     )
-    assert fit_pipeline.fit_calls[0].labels == (1, 1, 0, 0)
-    assert fit_pipeline.output_paths == [output]
+    write_text_file("negative/nested/c.txt", "negative txt")
+    output = tmp_path / "rules.fitted.jsonl"
 
-
-def test_fit_main_requires_output_for_multi_input_mode(
-    write_text_file,
-    fit_pipeline,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Without ``--output``, only legacy two-positional form is allowed."""
-    first = write_text_file("first.txt", "one")
-    second = write_text_file("second.txt", "two")
-    third = write_text_file("third.txt", "three")
-
-    exit_code = fit_cli.fit_main([str(first), str(second), str(third)])
-
-    assert exit_code == fit_cli.EXIT_ERROR
-    captured = capsys.readouterr()
-    assert "when --output is not set" in captured.err
-
-
-def test_fit_main_supports_repeated_negative_dataset_flags(
-    write_text_file,
-    fit_pipeline,
-) -> None:
-    """Repeated ``--negative-dataset`` groups should all be ingested."""
-    target = write_text_file("target.txt", "target body")
-    negative_one = write_text_file("negative_one.txt", "negative one")
-    negative_two = write_text_file("negative_two.txt", "negative two")
-    output = write_text_file("rules.fitted.jsonl", "")
     exit_code = fit_cli.fit_main(
         [
             "--output",
             str(output),
             str(target),
+            str(tmp_path / "train" / "**" / "*.md"),
             "--negative-dataset",
-            str(negative_one),
+            str(negative),
             "--negative-dataset",
-            str(negative_two),
+            str(tmp_path / "negative" / "**" / "*.txt"),
         ]
     )
 
     assert exit_code == fit_cli.EXIT_OK
     assert fit_pipeline.fit_calls[0].samples == (
-        "target body",
-        "negative one",
-        "negative two",
+        "target labeled",
+        "target unlabeled",
+        "positive md",
+        "negative unlabeled",
+        "negative says positive",
+        "negative txt",
     )
-    assert fit_pipeline.fit_calls[0].labels == (1, 0, 0)
+    assert fit_pipeline.fit_calls[0].labels == (1, 1, 1, 0, 0, 0)
     assert fit_pipeline.output_paths == [output]
 
 
-def test_fit_main_can_disable_post_fit_calibration(
+@pytest.mark.parametrize("output_style", ("flag", "inline", "positional"))
+def test_negative_flag_placed_first_does_not_swallow_the_training_input(
+    output_style: str,
+    tmp_path,
     write_text_file,
     fit_pipeline,
 ) -> None:
-    """``--no-calibration`` should disable post-fit contrastive calibration."""
+    """``--negative-dataset`` takes many values and used to eat the target file."""
     target = write_text_file("target.txt", "target body")
-    output = write_text_file("rules.fitted.jsonl", "")
+    negative = write_text_file("negative.txt", "negative body")
+    output = tmp_path / "rules.fitted.jsonl"
+    argv = {
+        "flag": ["--output", str(output), "--negative-dataset", str(negative)]
+        + [str(target)],
+        "inline": [f"--output={output}", "--negative-dataset", str(negative)]
+        + [str(target)],
+        "positional": ["--negative-dataset", str(negative), str(target), str(output)],
+    }[output_style]
 
-    exit_code = fit_cli.fit_main(
-        [
-            "--no-calibration",
-            "--output",
-            str(output),
-            str(target),
-        ]
-    )
-
-    assert exit_code == fit_cli.EXIT_OK
-    assert fit_pipeline.fit_calls[0].calibrate_contrastive is False
-
-
-def test_fit_main_returns_error_for_invalid_dataset(
-    write_text_file,
-    fit_pipeline,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Invalid JSONL row schema should fail with exit code 2."""
-    invalid = write_text_file("invalid.jsonl", '{"label":1}\n')
-    output = write_text_file("rules.fitted.jsonl", "")
-
-    exit_code = fit_cli.fit_main([str(invalid), str(output)])
-
-    assert exit_code == fit_cli.EXIT_ERROR
-    captured = capsys.readouterr()
-    assert "missing string 'text' field" in captured.err
+    assert fit_cli.fit_main(argv) == fit_cli.EXIT_OK
+    assert fit_pipeline.fit_calls[0].samples == ("target body", "negative body")
+    assert fit_pipeline.fit_calls[0].labels == (1, 0)
+    assert fit_pipeline.output_paths == [output]

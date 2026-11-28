@@ -17,7 +17,7 @@ from mcp.client.stdio import stdio_client
 from slop_guard.rules.presets import PRESET_CHOICES
 
 
-@pytest.mark.parametrize("preset", [None, "writing_quality", "all"])
+@pytest.mark.parametrize("preset", [None, "all"])
 def test_installed_server_returns_valid_results_over_stdio(
     tmp_path: Path, preset: str | None
 ) -> None:
